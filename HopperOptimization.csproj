@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <!-- Retain the installed assembly and directory names for existing players. -->
+    <AssemblyName>Bot</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GameDir Condition="'$(GameDir)' == ''">$(HOME)/.local/share/Steam/steamapps/common/Probably Stolen</GameDir>
+    <Managed>$(GameDir)/Probably Stolen_Data/Managed</Managed>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/**/*.cs" />
+    <GameLibrary Include="Assembly-CSharp;0Harmony;UnityEngine.CoreModule;UnityEngine.UI;UnityEngine.TextRenderingModule;Unity.TextMeshPro;UnityEngine.InputLegacyModule" />
+    <Reference Include="@(GameLibrary->'$(Managed)/%(Identity).dll')" Private="false" />
+    <None Update="manifest.xml" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="CheckGame" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(Managed)/%(GameLibrary.Identity).dll')"
+           Text="Missing $(Managed)/%(GameLibrary.Identity).dll. Set -p:GameDir to your Probably Stolen installation." />
+  </Target>
+  <Target Name="Deploy" AfterTargets="Build" Condition="'$(Deploy)' == 'true'">
+    <Copy SourceFiles="$(TargetPath);manifest.xml" DestinationFolder="$(GameDir)/Mods/Bot" />
+  </Target>
+  <Target Name="PackageMod" AfterTargets="Build" Condition="'$(PackageMod)' == 'true'">
+    <XmlPeek XmlInputPath="manifest.xml" Query="/ModManifest/ModVersion/text()">
+      <Output TaskParameter="Result" PropertyName="ModVersion" />
+    </XmlPeek>
+    <PropertyGroup>
+      <Stage>$(IntermediateOutputPath)mod-package</Stage>
+    </PropertyGroup>
+    <RemoveDir Directories="$(Stage)" />
+    <MakeDir Directories="dist" />
+    <Copy SourceFiles="$(TargetPath);manifest.xml" DestinationFolder="$(Stage)/Bot" />
+    <ZipDirectory SourceDirectory="$(Stage)" DestinationFile="dist/Hopper-Optimization-v$(ModVersion).zip" Overwrite="true" />
+  </Target>
+</Project>

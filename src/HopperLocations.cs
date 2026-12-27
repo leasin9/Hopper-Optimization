@@ -3,7 +3,7 @@ using System.Linq;
 using HarmonyLib;
 using UnityEngine;
 
-namespace Bot
+namespace HopperOptimization
 {
     [HarmonyPatch(typeof(HopperHelper))]
     internal static class HopperLocations

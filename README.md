@@ -2,7 +2,15 @@
 
 适配《深空当铺》1.0.2.2。使用原生 ModLoader 和游戏自带的 Harmony。
 
-## 对端位置与查找缓存（0.2.1）
+Set per-item transfer limits and locate linked hoppers in Probably Stolen. The mod uses the built-in mod loader. The in-game controls added by this mod are in Chinese.
+
+## 安装
+
+将本地构建生成的 ZIP 解压到游戏安装目录的 `Mods/` 下，确认存在 `Mods/Bot/manifest.xml` 和 `Mods/Bot/Bot.dll`。重启游戏并在模组菜单启用「进出料口优化」。升级已有安装时覆盖同名文件，避免重复安装。
+
+项目沿用 `Bot` 目录、`Bot.dll` 和 `leasin9.bot`，以兼容已有安装。详见 [更新记录](CHANGELOG.md)。
+
+## 对端位置与查找缓存
 
 - 打开进料口面板可查看出料口的位置。打开出料口面板可滚动查看关联的进料口。
 - 路径从库存区域开始，依次显示容器和端口名称。网格位置以物品包围框左上角为准，从第 1 行第 1 列开始。例如 `前柜台 → 零件箱（2行3列） → 出料口（1行4列）`。
@@ -21,11 +29,23 @@
 
 ## 编译与本地部署
 
-在本目录执行以下命令。省略 `-p:Deploy=true` 可仅编译。其他安装位置可传入 `-p:GameDir="/游戏目录"`。
+本地开发使用 .NET 10 SDK。Mod 目标框架为 `netstandard2.1`。完整编译需要本地游戏安装中的 `Probably Stolen_Data/Managed`，仓库不包含游戏源码或 DLL。
 
 ```bash
-~/.dotnet/dotnet build -c Release -p:Deploy=true
+git clone git@github.com:leasin9/Hopper-Optimization.git
+cd Hopper-Optimization
+dotnet build -c Release
 ```
+
+默认读取 Linux 下的 `~/.local/share/Steam/steamapps/common/Probably Stolen`。其他安装位置可在构建命令后追加 `-p:GameDir="/游戏安装目录/Probably Stolen"`。Windows 示例为 `-p:GameDir="D:/SteamLibrary/steamapps/common/Probably Stolen"`。
+
+| 操作 | 命令 |
+| --- | --- |
+| 运行不依赖游戏的规则测试 | `dotnet run --project tests/TransferRules.Tests.csproj -c Release` |
+| 编译并覆盖本地 Mods/Bot 中的 DLL 和清单 | `dotnet build -c Release -p:Deploy=true` |
+| 在 dist 生成带版本号的 ZIP | `dotnet build -c Release -p:PackageMod=true` |
+
+GitHub Actions 运行独立的规则测试。游戏内补丁、窗口和存档行为仍需在本地游戏中验证。打包版本读取自 `manifest.xml`，压缩包仅含 Mod DLL 与清单。
 
 ## 游戏内验证
 

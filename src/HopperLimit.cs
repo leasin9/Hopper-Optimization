@@ -3,25 +3,18 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using HarmonyLib;
+using static HopperOptimization.TransferRules;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
-namespace Bot
+namespace HopperOptimization
 {
-    public sealed class Entry : IMod
-    {
-        public void Init(ModManifest manifest) { }
-        public void OnEnable() { }
-        public void OnDisable() => HopperLocations.Reset();
-    }
-
     [HarmonyPatch(typeof(HopperHelper))]
     internal static class HopperLimit
     {
         private const string LimitTag = "BOT_HOPPER_LIMIT_INT";
         private const string ItemLimitsTag = "BOT_HOPPER_LIMITS_STRING";
-        private const int MaxLimit = 100;
         private static (int common, string items)? clipboard;
         private static readonly MethodInfo RebuildListMethod = AccessTools.Method(typeof(HopperHelper), "RebuildList");
 
@@ -34,38 +27,8 @@ namespace Bot
             intake.ModifyTag(LimitTag, state => state.Enable().SetInt(clamped));
         }
 
-        // HopperHelper already uses ';' as the separator between item identifiers.
-        private static Dictionary<string, int> ReadItems(GameItem intake)
-        {
-            var limits = new Dictionary<string, int>();
-            foreach (string entry in intake.ReadTagString(ItemLimitsTag).Split(';'))
-            {
-                int sep = entry.LastIndexOf('=');
-                if (sep > 0 && int.TryParse(entry.Substring(sep + 1), out int count)
-                    && count > 0 && count <= MaxLimit)
-                    limits[entry.Substring(0, sep)] = count;
-            }
-            return limits;
-        }
-
-        private static string FormatItems(Dictionary<string, int> limits, IEnumerable<string> allowedIds = null)
-        {
-            if (limits == null || limits.Count == 0) return "";
-            if (allowedIds != null)
-            {
-                var seen = new HashSet<string>();
-                var entries = new List<string>();
-                foreach (string id in allowedIds)
-                {
-                    if (seen.Add(id) && limits.TryGetValue(id, out int count) && count > 0 && count <= MaxLimit)
-                        entries.Add(id + "=" + count);
-                }
-                return string.Join(";", entries);
-            }
-            return string.Join(";", limits
-                .Where(kv => kv.Value > 0 && kv.Value <= MaxLimit)
-                .Select(kv => kv.Key + "=" + kv.Value));
-        }
+        private static Dictionary<string, int> ReadItems(GameItem intake) =>
+            TransferRules.Parse(intake.ReadTagString(ItemLimitsTag));
 
         private static void WriteItems(GameItem intake, string data) =>
             intake.ModifyTag(ItemLimitsTag, state => state.Enable().SetString(data ?? ""));
@@ -312,8 +275,7 @@ namespace Bot
                 // All stacks of the same identifier share one quota per run.
                 int limit = common;
                 if (allow) limits.TryGetValue(group.Key, out limit);
-                int available = group.Sum(Units) - keep;
-                if (limit > 0) available = Math.Min(available, limit);
+                int available = Available(group.Sum(Units), keep, limit);
                 foreach (var item in group)
                 {
                     if (available <= 0) break;
