@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ModManifest>
+  <ID>leasin9.bot</ID>
+  <Name>进出料口优化（Hopper Optimization）</Name>
+  <Author>leasin9</Author>
+  <ModVersion>0.2.1</ModVersion>
+  <Description>在原版进料口面板中设置每种物品的单次传送上限，白名单可逐项设置。0 表示不限。缓存出料口并在两端面板显示对端位置。</Description>
+  <GameVersions><Version>1.0.2.2</Version></GameVersions>
+  <Prerequisites />
+  <Assemblies><Assembly>Bot.dll</Assembly></Assemblies>
+  <Capabilities />
+</ModManifest>
