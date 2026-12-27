@@ -13,6 +13,8 @@ namespace HopperOptimization
         private static PlayerStore store;
         private static GameItem displayedOutlet;
         private static List<GameItem> sources;
+        private const string TransferId = "bot_outlet_transfer";
+        private static float nextSourceScan;
         private static float nextRefresh;
         private static float retryAt;
         private static readonly System.Reflection.MethodInfo refreshLink =
@@ -147,6 +149,15 @@ namespace HopperOptimization
             nextRefresh = retryAt = 0;
         }
 
+        // OpenOutletWindow passes only the unnamed transfer button to this helper.
+        [HarmonyPostfix, HarmonyPatch("SizeButtonsToCloseButton")]
+        internal static void CaptureTransferButton(CustomUIWindow window, List<CustomUIElement> buttons)
+        {
+            if (window?.id != HopperHelper.OUTLET_ID || buttons?.Count != 1 || buttons[0] == null) return;
+            buttons[0].id = TransferId;
+            window.RegisterElement(buttons[0]);
+        }
+
         // Reuse the reverse lookup already performed by OpenOutletWindow.
         [HarmonyPostfix, HarmonyPatch(nameof(HopperHelper.FindIntakesOf))]
         internal static void RememberSources(GameItem outlet, List<GameItem> __result, GameItem ___openOutlet)
@@ -154,6 +165,7 @@ namespace HopperOptimization
             if (outlet == null || outlet != ___openOutlet || __result == null) return;
             displayedOutlet = outlet;
             sources = __result.ToList();
+            nextSourceScan = Time.unscaledTime + 3f;
         }
 
         private static void UpdateText(CustomUIElement label, string text)
@@ -192,13 +204,21 @@ namespace HopperOptimization
             }
             if (Alive(___openOutlet))
             {
-                var label = ui.GetWindow(HopperHelper.OUTLET_ID)?.Get(LocationId);
-                if (sources == null || displayedOutlet != ___openOutlet)
+                var window = ui.GetWindow(HopperHelper.OUTLET_ID);
+                if (window == null || !window.IsAlive) return;
+                var label = window.Get(LocationId);
+                // Moving a linked container across inventory roots does not fire Link or Unlink.
+                if (sources == null || displayedOutlet != ___openOutlet || Time.unscaledTime >= nextSourceScan)
                     HopperHelper.FindIntakesOf(___openOutlet);
                 var lines = sources?.Where(i => Alive(i) && GeneralHelper.IsItemOwned(i)
                     && i.ReadTagInt(HopperHelper.LINK_INT) == ___openOutlet.uniqueId)
                     .Select(i => "进料口：" + Location(i)).ToList();
-                UpdateText(label, lines == null || lines.Count == 0 ? "进料口：未连接" : string.Join("\n", lines));
+                bool connected = lines != null && lines.Count > 0;
+                UpdateText(label, connected ? string.Join("\n", lines) : "进料口：未连接");
+                var transferButton = window.Get(TransferId);
+                if (transferButton != null && transferButton.IsAlive && transferButton.button != null
+                    && transferButton.button.interactable != connected)
+                    transferButton.SetInteractable(connected);
             }
         }
     }
