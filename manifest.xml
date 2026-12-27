@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ModManifest>
-  <ID>leasin9.bot</ID>
+  <ID>leasin9.hopper_optimization</ID>
   <Name>进出料口优化（Hopper Optimization）</Name>
   <Author>leasin9</Author>
   <ModVersion>0.2.1</ModVersion>
-  <Description>在原版进料口面板中设置每种物品的单次传送上限，白名单可逐项设置。0 表示不限。缓存出料口并在两端面板显示对端位置。</Description>
+  <Description>支持一个进料口连接多个出料口（按顺序溢出分发、可调整优先级与单独断开）；在原版进料口面板中设置每种物品单次传送上限（各出料口独立限额、共用进料口设置，0 表示不限）；打开进/出料口配置窗口时直接高亮对端端口及所在容器。</Description>
   <GameVersions><Version>1.0.2.2</Version></GameVersions>
   <Prerequisites />
-  <Assemblies><Assembly>Bot.dll</Assembly></Assemblies>
+  <Assemblies><Assembly>HopperOptimization.dll</Assembly></Assemblies>
   <Capabilities />
 </ModManifest>

@@ -1,232 +1,643 @@
 using System.Collections.Generic;
 using System.Linq;
 using HarmonyLib;
+using TMPro;
 using UnityEngine;
+using UnityEngine.UI;
 
 namespace HopperOptimization
 {
+    internal sealed class PeerHighlightGraphic : MaskableGraphic
+    {
+        internal float thickness = 2.5f;
+        internal float fillAlpha = 0.14f;
+
+        protected override void OnPopulateMesh(VertexHelper vh)
+        {
+            vh.Clear();
+            Rect r = GetPixelAdjustedRect();
+            if (r.width <= 0f || r.height <= 0f) return;
+
+            float t = Mathf.Min(thickness, Mathf.Min(r.width, r.height) * 0.5f);
+            Color c = color;
+            Color32 borderCol = c;
+            Color32 fillCol = new Color(c.r, c.g, c.b, c.a * fillAlpha);
+
+            if (fillAlpha > 0f && r.width > t * 2f && r.height > t * 2f)
+                AddQuad(vh, r.xMin + t, r.yMin + t, r.xMax - t, r.yMax - t, fillCol);
+
+            AddQuad(vh, r.xMin, r.yMax - t, r.xMax, r.yMax, borderCol);
+            AddQuad(vh, r.xMin, r.yMin, r.xMax, r.yMin + t, borderCol);
+            AddQuad(vh, r.xMin, r.yMin + t, r.xMin + t, r.yMax - t, borderCol);
+            AddQuad(vh, r.xMax - t, r.yMin + t, r.xMax, r.yMax - t, borderCol);
+        }
+
+        private static void AddQuad(VertexHelper vh, float x0, float y0, float x1, float y1, Color32 col)
+        {
+            if (x1 <= x0 || y1 <= y0) return;
+            int i = vh.currentVertCount;
+            vh.AddVert(new Vector3(x0, y0, 0f), col, Vector2.zero);
+            vh.AddVert(new Vector3(x0, y1, 0f), col, Vector2.zero);
+            vh.AddVert(new Vector3(x1, y1, 0f), col, Vector2.zero);
+            vh.AddVert(new Vector3(x1, y0, 0f), col, Vector2.zero);
+            vh.AddTriangle(i, i + 1, i + 2);
+            vh.AddTriangle(i, i + 2, i + 3);
+        }
+    }
+
     [HarmonyPatch(typeof(HopperHelper))]
     internal static class HopperLocations
     {
-        // Keep the endpoint, never its inventory or coordinates.
-        private static readonly Dictionary<int, GameItem> outlets = new Dictionary<int, GameItem>();
-        private static PlayerStore store;
-        private static GameItem displayedOutlet;
-        private static List<GameItem> sources;
-        private const string TransferId = "bot_outlet_transfer";
-        private static float nextSourceScan;
+        private const string LinksTag = "HOPPER_OPTIMIZATION_LINKS_STRING";
+        private const string OutletsBoxId = "hopper_optimization_outlets_box";
+        private const string OverlayNodeName = "HopperOpt_PeerHighlight";
+
+        private static readonly Color DirectColor = new Color(0.20f, 0.96f, 1.00f, 1.00f);
+        private static readonly Color ContainerColor = new Color(1.00f, 0.77f, 0.22f, 1.00f);
+
+        private sealed class OverlayEntry
+        {
+            internal GameObject Root;
+            internal PeerHighlightGraphic Graphic;
+            internal Color BaseColor;
+        }
+
+        private static readonly Dictionary<RectTransform, OverlayEntry> activeOverlays =
+            new Dictionary<RectTransform, OverlayEntry>();
+
+        private static int cachedFrame = -1;
+        private static readonly Dictionary<int, GameItem> frameOutlets = new Dictionary<int, GameItem>();
+        private static readonly List<GameItem> frameIntakes = new List<GameItem>();
+
+        private static RectTransform intakeOutletsHost;
+        private static GameObject intakeOutletsBox;
+        private static string lastIntakeSignature;
         private static float nextRefresh;
-        private static float retryAt;
+
         private static readonly System.Reflection.MethodInfo refreshLink =
             AccessTools.Method(typeof(HopperHelper), "RefreshLink");
-        private const string LocationId = "bot_location";
+        private static readonly System.Reflection.MethodInfo fitWindowHeight =
+            AccessTools.Method(typeof(HopperHelper), "FitWindowHeight", new System.Type[0]);
+
+        private static void InvalidateFrameIndex()
+        {
+            cachedFrame = -1;
+            frameOutlets.Clear();
+            frameIntakes.Clear();
+        }
+
+        private static bool EnsureFrameIndex()
+        {
+            if (SaveManager.IsDecoding || PlayerStore.Instance == null || EmporiumEntry.Instance == null)
+                return false;
+            int frame = Time.frameCount;
+            if (cachedFrame == frame) return true;
+
+            cachedFrame = frame;
+            frameOutlets.Clear();
+            frameIntakes.Clear();
+            foreach (GameItem item in PlayerStore.Instance.FindAllItem())
+            {
+                if (!Alive(item) || !GeneralHelper.IsItemOwned(item)) continue;
+                if (HopperHelper.IsOutlet(item) && item.uniqueId != 0)
+                    frameOutlets[item.uniqueId] = item;
+                else if (HopperHelper.IsIntake(item))
+                    frameIntakes.Add(item);
+            }
+            return true;
+        }
 
         [HarmonyPostfix, HarmonyPatch("ResetForNewScene")]
         internal static void Reset()
         {
-            outlets.Clear();
-            store = null;
-            displayedOutlet = null;
-            sources = null;
-            nextRefresh = retryAt = 0;
+            ClearHighlights();
+            InvalidateFrameIndex();
+            intakeOutletsHost = null;
+            intakeOutletsBox = null;
+            lastIntakeSignature = null;
+            nextRefresh = 0;
         }
 
-        private static bool Alive(GameItem item) =>
+        internal static bool Alive(GameItem item) =>
             item != null && !(item is GameItemElement element && element.IsDestroyed());
 
-        // Same roots as PlayerStore.FindAllItem. A carried or detached container
-        // must not remain reachable just because its contents are still owned.
-        private static string Root(GraphNodeStorage node, EmporiumEntry shop)
+        internal static List<int> GetOutletIds(GameItem intake)
         {
-            if (node == shop.invWindow) return "库存";
-            if (node == shop.frontInvWindow) return "前柜台";
-            if (node == shop.backInvWindow || node == shop.backInvinvElementCounter) return "后柜台";
-            if (node == shop.showcaseWindow) return "展示柜";
-            if (node == shop.trashInvWindow) return "垃圾桶";
-            if (node == shop.docInvWindow) return "文件栏";
-            if (node == shop.hiddenWindow) return "隐藏库存";
-            if (node == shop.afterhourWindow) return "夜间库存";
-            if (node == shop.vendingFountainWindow) return "饮料机";
-            if (node == shop.vendingMachineWindow) return "自动售货机";
-            return null;
+            if (intake == null) return new List<int>();
+            return TransferRules.ParseLinks(
+                intake.ReadTagString(LinksTag),
+                intake.ReadTagInt(HopperHelper.LINK_INT));
         }
 
-        private static string Trace(GameItem endpoint, List<string> path = null)
+        internal static void SetOutletIds(GameItem intake, IEnumerable<int> ids)
         {
-            var shop = EmporiumEntry.Instance;
-            if (shop == null) return null;
-            GraphNodeStorage node = endpoint;
-            // Ambiguous or unusually deep graphs fall back to vanilla lookup.
-            for (int depth = 0; node != null && depth < 128; depth++)
+            if (intake == null) return;
+            string formatted = TransferRules.FormatLinks(ids);
+            var clean = TransferRules.ParseLinks(formatted);
+            int primary = clean.Count > 0 ? clean[0] : 0;
+            intake.ModifyTag(LinksTag, state => state.Enable().SetString(formatted));
+            intake.ModifyTag(HopperHelper.LINK_INT, state => state.Enable().SetInt(primary));
+        }
+
+        private static Dictionary<int, GameItem> FindOutletMap(List<int> ids)
+        {
+            var resolved = new Dictionary<int, GameItem>();
+            if (ids == null || ids.Count == 0 || !EnsureFrameIndex())
+                return resolved;
+            foreach (int id in ids)
             {
-                if (node is GameItem item)
+                if (frameOutlets.TryGetValue(id, out var outlet)
+                    && Alive(outlet) && HopperHelper.IsOutlet(outlet) && GeneralHelper.IsItemOwned(outlet))
                 {
-                    if (!Alive(item) || item.parentInventory == null) return null;
-                    if (path != null)
-                    {
-                        string name = item.GetDisplayName(preferCustomName: true);
-                        var shape = item.modifiedShape;
-                        if (item.parentInventory is GameGridInventory && shape != null)
-                            name += $"（{shape.minY + 1}行{shape.minX + 1}列）";
-                        path.Add(name);
-                    }
-                    node = item.parentInventory;
-                    continue;
-                }
-                string root = Root(node, shop);
-                if (root != null) return root;
-                if (node is GameInventory inv) node = inv.parent;
-                else
-                {
-                    var parents = node.parents;
-                    if (parents == null || parents.Count != 1) return null;
-                    node = parents[0];
+                    resolved[id] = outlet;
                 }
             }
-            return null;
+            return resolved;
         }
 
-        private static string Location(GameItem endpoint)
+        internal static List<GameItem> FindOutlets(GameItem intake)
         {
-            var path = new List<string>();
-            string root = Trace(endpoint, path);
-            path.Add(root ?? "位置待确认");
-            path.Reverse();
-            return string.Join(" → ", path);
+            var list = new List<GameItem>();
+            var ids = GetOutletIds(intake);
+            if (ids.Count == 0) return list;
+            var map = FindOutletMap(ids);
+            foreach (int id in ids)
+            {
+                if (map.TryGetValue(id, out var outlet))
+                    list.Add(outlet);
+            }
+            return list;
         }
 
         [HarmonyPrefix, HarmonyPatch(nameof(HopperHelper.FindOutlet))]
-        internal static bool Lookup(GameItem intake, ref GameItem __result)
+        internal static bool LookupFirstOutlet(GameItem intake, ref GameItem __result)
         {
-            if (!ReferenceEquals(store, PlayerStore.Instance))
-            {
-                Reset();
-                store = PlayerStore.Instance;
-            }
-            if (SaveManager.IsDecoding || store == null || intake == null) return true;
-            int id = intake.ReadTagInt(HopperHelper.LINK_INT);
-            if (id == 0 || !outlets.TryGetValue(id, out var outlet)) return true;
-            if (!Alive(outlet) || outlet.uniqueId != id || !HopperHelper.IsOutlet(outlet)
-                || !GeneralHelper.IsItemOwned(outlet) || Trace(outlet) == null)
-            {
-                outlets.Remove(id);
-                return true;
-            }
-            __result = outlet;
+            if (SaveManager.IsDecoding || intake == null) return true;
+            var found = FindOutlets(intake);
+            __result = found.Count > 0 ? found[0] : null;
             return false;
         }
 
-        [HarmonyPostfix, HarmonyPatch(nameof(HopperHelper.FindOutlet))]
-        internal static void Remember(GameItem __result)
+        [HarmonyPrefix, HarmonyPatch(nameof(HopperHelper.FindIntakesOf))]
+        internal static bool FindAllIntakes(GameItem outlet, ref List<GameItem> __result)
         {
-            if (!SaveManager.IsDecoding && Alive(__result) && __result.uniqueId != 0)
-                outlets[__result.uniqueId] = __result;
+            var list = new List<GameItem>();
+            if (outlet == null || outlet.uniqueId == 0 || !EnsureFrameIndex())
+            {
+                __result = list;
+                return false;
+            }
+            int targetId = outlet.uniqueId;
+            foreach (GameItem item in frameIntakes)
+            {
+                if (Alive(item) && HopperHelper.IsIntake(item) && GeneralHelper.IsItemOwned(item)
+                    && TransferRules.ContainsLink(
+                        item.ReadTagString(LinksTag),
+                        item.ReadTagInt(HopperHelper.LINK_INT),
+                        targetId))
+                {
+                    list.Add(item);
+                }
+            }
+            __result = list;
+            return false;
         }
 
-        [HarmonyPostfix, HarmonyPatch(nameof(HopperHelper.Link))]
-        internal static void Linked() => Changed();
+        [HarmonyPrefix, HarmonyPatch(nameof(HopperHelper.Link))]
+        internal static bool LinkAppend(GameItem intake, GameItem outlet)
+        {
+            if (!HopperHelper.CanLink(intake, outlet)) return false;
+            int id = outlet.GetUniqueID();
+            var next = TransferRules.AddLink(GetOutletIds(intake), id);
+            SetOutletIds(intake, next);
+            Changed();
+            return false;
+        }
 
         [HarmonyPostfix, HarmonyPatch(nameof(HopperHelper.Unlink))]
+        internal static void UnlinkAll(GameItem intake)
+        {
+            if (intake != null)
+                intake.ModifyTag(LinksTag, state => state.Enable().SetString(""));
+            Changed();
+        }
+
         internal static void Changed()
         {
-            sources = null;
-            nextRefresh = retryAt = 0;
+            InvalidateFrameIndex();
+            lastIntakeSignature = null;
+            nextRefresh = 0;
         }
 
-        [HarmonyPostfix, HarmonyPatch("AddColorRow")]
-        internal static void AddLocation(CustomUIBuilder builder, GameItem hopper)
+        private static void PlayClick() =>
+            AudioManager.Instance?.Play("interface_click");
+
+        private static void StyleCompactButton(CustomUIElement btn, string tooltip)
         {
-            bool outlet = HopperHelper.IsOutlet(hopper);
-            if (outlet)
+            if (btn?.root == null) return;
+            var group = btn.root.GetComponent<HorizontalLayoutGroup>();
+            if (group != null) group.padding = new RectOffset(0, 0, 0, 0);
+            btn.SetPreferredSize(26f, 26f);
+            btn.SetFixedWidth(26f);
+            btn.SetTooltip(tooltip);
+        }
+
+        private static void MoveOutlet(GameItem intake, int index, int delta)
+        {
+            PlayClick();
+            var next = TransferRules.MoveLink(GetOutletIds(intake), index, delta);
+            SetOutletIds(intake, next);
+            Changed();
+            refreshLink?.Invoke(null, null);
+        }
+
+        private static void UnlinkSingle(GameItem intake, int outletId)
+        {
+            PlayClick();
+            var next = TransferRules.RemoveLink(GetOutletIds(intake), outletId);
+            SetOutletIds(intake, next);
+            Changed();
+            refreshLink?.Invoke(null, null);
+        }
+
+        [HarmonyPostfix, HarmonyPriority(Priority.High), HarmonyPatch("AddColorRow")]
+        internal static void AddMultiOutletPanel(CustomUIBuilder builder, GameItem hopper)
+        {
+            if (HopperHelper.IsIntake(hopper))
             {
-                displayedOutlet = hopper;
-                sources = null;
-                builder.BeginScroll(100f);
+                builder.BeginScroll(84f);
+                intakeOutletsHost = builder.CurrentContainer;
+                var scroll = intakeOutletsHost != null
+                    ? intakeOutletsHost.GetComponentInParent<ScrollRect>(includeInactive: true)
+                    : null;
+                intakeOutletsBox = scroll != null ? scroll.gameObject : null;
+                if (intakeOutletsBox != null)
+                {
+                    builder.Handle.RegisterElement(CustomUIElement.Bind(intakeOutletsBox, OutletsBoxId));
+                    intakeOutletsBox.SetActive(GetOutletIds(hopper).Count > 1);
+                }
+                builder.End();
+                lastIntakeSignature = null;
             }
-            builder.AddLabel(outlet ? "进料口：未连接" : "出料口：未连接", LocationId);
-            if (builder.Last?.text != null) builder.Last.text.enableWordWrapping = true;
-            if (outlet) builder.End();
-            nextRefresh = retryAt = 0;
+            nextRefresh = 0;
         }
 
-        // OpenOutletWindow passes only the unnamed transfer button to this helper.
-        [HarmonyPostfix, HarmonyPatch("SizeButtonsToCloseButton")]
-        internal static void CaptureTransferButton(CustomUIWindow window, List<CustomUIElement> buttons)
+        [HarmonyPostfix, HarmonyPatch("RefreshLink")]
+        internal static void RefreshIntakeTitle(GameItem ___openItem)
         {
-            if (window?.id != HopperHelper.OUTLET_ID || buttons?.Count != 1 || buttons[0] == null) return;
-            buttons[0].id = TransferId;
-            window.RegisterElement(buttons[0]);
+            var window = CustomUIManager.Instance?.GetWindow(HopperHelper.INTAKE_ID);
+            if (window == null || !window.IsAlive || ___openItem == null) return;
+            var ids = GetOutletIds(___openItem);
+            if (ids.Count == 0) return;
+
+            window.Get("unlink")?.SetInteractable(true);
+            if (ids.Count > 1)
+            {
+                var map = FindOutletMap(ids);
+                string status = map.Count == ids.Count
+                    ? $"已连接 {ids.Count} 个出料口"
+                    : $"已连接 {map.Count}/{ids.Count} 个出料口";
+                string title = GeneralHelper.HasCustomName(___openItem)
+                    ? $"{___openItem.GetDisplayName(preferCustomName: true)} ({___openItem.name})"
+                    : ___openItem.name;
+                window.SetTitle(title + " · " + RichTextBuilder.Color(status, RenderHandler.ColorPalette.LightCyan));
+            }
         }
 
-        // Reuse the reverse lookup already performed by OpenOutletWindow.
-        [HarmonyPostfix, HarmonyPatch(nameof(HopperHelper.FindIntakesOf))]
-        internal static void RememberSources(GameItem outlet, List<GameItem> __result, GameItem ___openOutlet)
+        [HarmonyPostfix, HarmonyPatch("ResetWindowState")]
+        internal static void OnIntakeWindowClosed()
         {
-            if (outlet == null || outlet != ___openOutlet || __result == null) return;
-            displayedOutlet = outlet;
-            sources = __result.ToList();
-            nextSourceScan = Time.unscaledTime + 3f;
+            intakeOutletsHost = null;
+            intakeOutletsBox = null;
+            lastIntakeSignature = null;
+            nextRefresh = 0;
         }
 
-        private static void UpdateText(CustomUIElement label, string text)
+        private static void RebuildIntakeOutlets(CustomUIManager ui, CustomUIWindow window, GameItem intake,
+            List<(int id, string text)> entries)
         {
-            if (label != null && label.GetText() != text) label.SetText(text);
+            bool show = entries.Count > 1;
+            if (intakeOutletsBox != null && intakeOutletsBox.activeSelf != show)
+            {
+                intakeOutletsBox.SetActive(show);
+                fitWindowHeight?.Invoke(null, null);
+            }
+            if (!show || intakeOutletsHost == null) return;
+
+            CustomUIBuilder.ClearContainer(intakeOutletsHost);
+            var builder = new CustomUIBuilder(ui, window, intakeOutletsHost);
+            for (int i = 0; i < entries.Count; i++)
+            {
+                int index = i;
+                int outletId = entries[i].id;
+                string caption = entries[i].text;
+
+                builder.BeginRow(4f, TextAnchor.MiddleLeft);
+
+                builder.AddLabel(caption).WithTooltip(caption);
+                var textEl = builder.Last;
+                if (textEl?.text != null)
+                {
+                    textEl.text.enableWordWrapping = false;
+                    textEl.text.overflowMode = TextOverflowModes.Ellipsis;
+                }
+
+                builder.AddFlexibleSpace();
+
+                builder.AddButton("↑", () => MoveOutlet(intake, index, -1));
+                StyleCompactButton(builder.Last, "上移（提高顺序优先级）");
+                builder.Last?.SetInteractable(index > 0);
+
+                builder.AddButton("↓", () => MoveOutlet(intake, index, 1));
+                StyleCompactButton(builder.Last, "下移（降低顺序优先级）");
+                builder.Last?.SetInteractable(index < entries.Count - 1);
+
+                builder.AddCloseButton(() => UnlinkSingle(intake, outletId))
+                    .WithTooltip("断开此出料口");
+                builder.Last?.SetPreferredSize(26f, 26f);
+                builder.Last?.SetFixedWidth(26f);
+
+                builder.End();
+            }
+
+            CustomUIBuilder.RebuildLayout(intakeOutletsHost);
+        }
+
+        private static RectTransform AnchorOf(GameItemElement element)
+        {
+            if (element == null || element.IsDestroyed()) return null;
+            if (element.rotator != null && element.rotator.rectTransform != null)
+                return element.rotator.rectTransform;
+            return element.rectTransform;
+        }
+
+        private static MachineryTabs FindTabs(MachineryPanelRow row)
+        {
+            var storagePanel = row.GetPanel("storage");
+            if (storagePanel?.content is MachineryTabs storageTabs)
+                return storageTabs;
+            var panels = row.Panels;
+            if (panels == null) return null;
+            for (int i = 0; i < panels.Count; i++)
+            {
+                if (panels[i]?.content is MachineryTabs tabs)
+                    return tabs;
+            }
+            return null;
+        }
+
+        private static List<RectTransform> FindTabPlates(MachineryTabs tabs, int count)
+        {
+            var result = new List<RectTransform>();
+            if (tabs == null || count <= 0 || tabs.rectTransform == null) return result;
+            Transform root = tabs.rectTransform;
+            for (int i = 0; i < root.childCount; i++)
+            {
+                Transform child = root.GetChild(i);
+                if (child == null) continue;
+                var plates = new List<RectTransform>();
+                for (int j = 0; j < child.childCount; j++)
+                {
+                    Transform leaf = child.GetChild(j);
+                    if (leaf == null) continue;
+                    bool isPlate = true;
+                    for (int k = 0; k < leaf.childCount; k++)
+                    {
+                        var sub = leaf.GetChild(k);
+                        if (sub != null && sub.GetComponent<TreeNodeRender>() != null)
+                        {
+                            isPlate = false;
+                            break;
+                        }
+                    }
+                    if (!isPlate) continue;
+                    var render = leaf.GetComponent<TreeNodeRender>();
+                    if (render != null && render.eventHandler != null && leaf is RectTransform rt)
+                        plates.Add(rt);
+                }
+                if (plates.Count == count) return plates;
+            }
+            return result;
+        }
+
+        private static void CollectPeerTargets(GameItem peer, Dictionary<RectTransform, (Color color, float thickness, float fillAlpha)> desired)
+        {
+            if (!Alive(peer)) return;
+            if (peer is GameItemElement peerElem)
+            {
+                var anchor = AnchorOf(peerElem);
+                if (anchor != null)
+                    desired[anchor] = (DirectColor, 2.5f, 0.16f);
+            }
+
+            // Highlight ancestor containers (and active multi-tab headers) so peers inside closed boxes/tabs are easy to locate.
+            var inv = peer.parentInventory;
+            for (int depth = 0; inv != null && depth < 32; depth++)
+            {
+                var container = inv.GetParentItem();
+                if (!Alive(container)) break;
+
+                if (container is GameItemElement containerElem)
+                {
+                    var anchor = AnchorOf(containerElem);
+                    if (anchor != null && !desired.ContainsKey(anchor))
+                        desired[anchor] = (ContainerColor, 2.5f, 0.10f);
+                }
+
+                if (container.contentWindow != null && container.contentWindow.IsVisible()
+                    && container.contentWindow.childElement is MachineryPanelRow row)
+                {
+                    var tabs = FindTabs(row);
+                    if (tabs != null && tabs.count > 0)
+                    {
+                        var plates = FindTabPlates(tabs, tabs.count);
+                        if (plates.Count == tabs.count)
+                        {
+                            for (int t = 0; t < tabs.count; t++)
+                            {
+                                var pageStorage = MachineryContainerUtils.Collect(tabs.GetPage(t));
+                                if (pageStorage.Contains(inv))
+                                {
+                                    var plate = plates[t];
+                                    if (plate != null && !desired.ContainsKey(plate))
+                                        desired[plate] = (ContainerColor, 2f, 0.14f);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                inv = container.parentInventory;
+            }
+        }
+
+        private static void SyncHighlights(Dictionary<RectTransform, (Color color, float thickness, float fillAlpha)> desired)
+        {
+            if (desired.Count == 0)
+            {
+                ClearHighlights();
+                return;
+            }
+
+            List<RectTransform> toRemove = null;
+            foreach (var kv in activeOverlays)
+            {
+                if (kv.Key == null || kv.Value.Root == null || kv.Value.Graphic == null || !desired.ContainsKey(kv.Key))
+                {
+                    if (toRemove == null) toRemove = new List<RectTransform>();
+                    toRemove.Add(kv.Key);
+                }
+            }
+            if (toRemove != null)
+            {
+                foreach (var key in toRemove)
+                {
+                    if (activeOverlays.TryGetValue(key, out var entry) && entry.Root != null)
+                        Object.Destroy(entry.Root);
+                    activeOverlays.Remove(key);
+                }
+            }
+
+            foreach (var kv in desired)
+            {
+                var anchor = kv.Key;
+                var spec = kv.Value;
+                if (anchor == null) continue;
+
+                if (!activeOverlays.TryGetValue(anchor, out var entry) || entry.Root == null || entry.Graphic == null)
+                {
+                    var go = new GameObject(OverlayNodeName, typeof(RectTransform));
+                    go.transform.SetParent(anchor, worldPositionStays: false);
+                    var rt = go.transform as RectTransform;
+                    rt.anchorMin = Vector2.zero;
+                    rt.anchorMax = Vector2.one;
+                    rt.pivot = new Vector2(0.5f, 0.5f);
+                    rt.offsetMin = Vector2.zero;
+                    rt.offsetMax = Vector2.zero;
+                    rt.localRotation = Quaternion.identity;
+                    rt.localScale = Vector3.one;
+
+                    var graphic = go.AddComponent<PeerHighlightGraphic>();
+                    graphic.raycastTarget = false;
+                    graphic.color = spec.color;
+                    entry = new OverlayEntry { Root = go, Graphic = graphic, BaseColor = spec.color };
+                    activeOverlays[anchor] = entry;
+                }
+
+                if (entry.BaseColor != spec.color)
+                {
+                    entry.BaseColor = spec.color;
+                    entry.Graphic.color = spec.color;
+                }
+                if (!Mathf.Approximately(entry.Graphic.thickness, spec.thickness)
+                    || !Mathf.Approximately(entry.Graphic.fillAlpha, spec.fillAlpha))
+                {
+                    entry.Graphic.thickness = spec.thickness;
+                    entry.Graphic.fillAlpha = spec.fillAlpha;
+                    entry.Graphic.SetVerticesDirty();
+                }
+                if (entry.Root.transform.GetSiblingIndex() != anchor.childCount - 1)
+                    entry.Root.transform.SetAsLastSibling();
+            }
+        }
+
+        private static void PulseHighlights()
+        {
+            if (activeOverlays.Count == 0) return;
+            float pulse = 0.65f + 0.35f * (0.5f + 0.5f * Mathf.Sin(Time.unscaledTime * 5f));
+            foreach (var kv in activeOverlays)
+            {
+                var g = kv.Value.Graphic;
+                if (g == null) continue;
+                var cr = g.canvasRenderer;
+                if (cr != null) cr.SetAlpha(pulse);
+            }
+        }
+
+        internal static void ClearHighlights()
+        {
+            if (activeOverlays.Count == 0) return;
+            foreach (var kv in activeOverlays)
+            {
+                if (kv.Value.Root != null)
+                    Object.Destroy(kv.Value.Root);
+            }
+            activeOverlays.Clear();
         }
 
         [HarmonyPostfix, HarmonyPatch(nameof(HopperHelper.HandleInput))]
         internal static void Refresh(GameItem ___openItem, GameItem ___openOutlet)
         {
-            if (___openOutlet == null)
+            if (___openItem == null)
             {
-                sources = null;
-                displayedOutlet = null;
+                intakeOutletsHost = null;
+                intakeOutletsBox = null;
+                lastIntakeSignature = null;
             }
-            if (___openItem == null && ___openOutlet == null) return;
+
+            if (___openItem == null && ___openOutlet == null)
+            {
+                ClearHighlights();
+                return;
+            }
+
+            PulseHighlights();
+
             var ui = CustomUIManager.Instance;
             if (ui == null || SaveManager.IsDecoding || Time.unscaledTime < nextRefresh) return;
             nextRefresh = Time.unscaledTime + 0.5f;
+
+            var desiredHighlights = new Dictionary<RectTransform, (Color color, float thickness, float fillAlpha)>();
+
             if (Alive(___openItem))
             {
-                var label = ui.GetWindow(HopperHelper.INTAKE_ID)?.Get(LocationId);
-                int id = ___openItem.ReadTagInt(HopperHelper.LINK_INT);
-                if (label != null && (id == 0 || outlets.ContainsKey(id) || Time.unscaledTime >= retryAt))
+                var window = ui.GetWindow(HopperHelper.INTAKE_ID);
+                if (window != null && window.IsAlive)
                 {
-                    var peer = id == 0 ? null : HopperHelper.FindOutlet(___openItem);
-                    if (peer == null) retryAt = Time.unscaledTime + 3f;
-                    string text = "出料口：" + (id == 0 ? "未连接" :
-                        peer == null ? "暂未找到" : Location(peer));
-                    if (label.GetText() != text)
+                    var ids = GetOutletIds(___openItem);
+                    var map = FindOutletMap(ids);
+
+                    var entries = new List<(int id, string text)>(ids.Count);
+                    for (int i = 0; i < ids.Count; i++)
                     {
-                        label.SetText(text);
+                        int id = ids[i];
+                        if (map.TryGetValue(id, out var peer))
+                        {
+                            CollectPeerTargets(peer, desiredHighlights);
+                            string label = peer.GetDisplayName(preferCustomName: true);
+                            entries.Add((id, $"{i + 1}. {label}"));
+                        }
+                        else
+                        {
+                            entries.Add((id, $"{i + 1}. 暂未找到"));
+                        }
+                    }
+
+                    string signature = entries.Count <= 1
+                        ? "SINGLE"
+                        : string.Join("\n", entries.Select(e => e.id + "|" + e.text));
+                    if (signature != lastIntakeSignature)
+                    {
+                        lastIntakeSignature = signature;
+                        RebuildIntakeOutlets(ui, window, ___openItem, entries);
                         refreshLink?.Invoke(null, null);
                     }
                 }
             }
+
             if (Alive(___openOutlet))
             {
                 var window = ui.GetWindow(HopperHelper.OUTLET_ID);
-                if (window == null || !window.IsAlive) return;
-                var label = window.Get(LocationId);
-                // Moving a linked container across inventory roots does not fire Link or Unlink.
-                if (sources == null || displayedOutlet != ___openOutlet || Time.unscaledTime >= nextSourceScan)
-                    HopperHelper.FindIntakesOf(___openOutlet);
-                var lines = sources?.Where(i => Alive(i) && GeneralHelper.IsItemOwned(i)
-                    && i.ReadTagInt(HopperHelper.LINK_INT) == ___openOutlet.uniqueId)
-                    .Select(i => "进料口：" + Location(i)).ToList();
-                bool connected = lines != null && lines.Count > 0;
-                UpdateText(label, connected ? string.Join("\n", lines) : "进料口：未连接");
-                var transferButton = window.Get(TransferId);
-                if (transferButton != null && transferButton.IsAlive && transferButton.button != null
-                    && transferButton.button.interactable != connected)
-                    transferButton.SetInteractable(connected);
+                if (window != null && window.IsAlive)
+                {
+                    foreach (var intake in HopperHelper.FindIntakesOf(___openOutlet))
+                        CollectPeerTargets(intake, desiredHighlights);
+                }
             }
-        }
-    }
 
-    [HarmonyPatch(typeof(SaveManager), nameof(SaveManager.DecodeNodes))]
-    internal static class ClearLocationsOnLoad
-    {
-        [HarmonyPrefix]
-        internal static void BeforeDecode() => HopperLocations.Reset();
+            SyncHighlights(desiredHighlights);
+            PulseHighlights();
+        }
     }
 }

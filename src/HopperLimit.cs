@@ -13,9 +13,10 @@ namespace HopperOptimization
     [HarmonyPatch(typeof(HopperHelper))]
     internal static class HopperLimit
     {
-        private const string LimitTag = "BOT_HOPPER_LIMIT_INT";
-        private const string ItemLimitsTag = "BOT_HOPPER_LIMITS_STRING";
+        private const string LimitTag = "HOPPER_OPTIMIZATION_LIMIT_INT";
+        private const string ItemLimitsTag = "HOPPER_OPTIMIZATION_LIMITS_STRING";
         private static (int common, string items)? clipboard;
+        private static GameItem forcedOutlet;
         private static readonly MethodInfo RebuildListMethod = AccessTools.Method(typeof(HopperHelper), "RebuildList");
 
         private static int Read(GameItem intake) =>
@@ -39,6 +40,16 @@ namespace HopperOptimization
         private static int StepDelta() =>
             (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) ? 10 : 1;
 
+        private static bool IsAway() =>
+            MapUIManager.Instance != null && MapUIManager.Instance.IsOutside;
+
+        private static bool Passes(int mode, HashSet<string> list, GameItem item)
+        {
+            if (mode == HopperHelper.FILTER_ALL) return true;
+            bool listed = list.Contains(item.identifier);
+            return mode == HopperHelper.FILTER_ALLOW ? listed : !listed;
+        }
+
         private static void StyleStepButton(CustomUIElement btn, string tooltip)
         {
             if (btn?.root == null) return;
@@ -49,17 +60,17 @@ namespace HopperOptimization
             btn.SetTooltip(tooltip);
         }
 
-        [HarmonyPostfix, HarmonyPatch("AddColorRow")]
+        [HarmonyPostfix, HarmonyPriority(Priority.Normal), HarmonyPatch("AddColorRow")]
         internal static void AddControl(CustomUIBuilder builder, GameItem hopper)
         {
             if (!HopperHelper.IsIntake(hopper)) return;
             int current = Read(hopper);
             string Caption(int n) => "每种物品每次传送上限" + (n == 0 ? "：不限" : $"：{n} 件");
-            builder.AddLabel(Caption(current), "bot_common");
+            builder.AddLabel(Caption(current), "hopper_optimization_common");
             var label = builder.Last;
 
             builder.BeginRow(6f, TextAnchor.MiddleLeft);
-            builder.Handle.RegisterElement(CustomUIElement.Bind(builder.CurrentContainer.gameObject, "bot_common_row"));
+            builder.Handle.RegisterElement(CustomUIElement.Bind(builder.CurrentContainer.gameObject, "hopper_optimization_common_row"));
             CustomUIElement minus = null, slider = null, plus = null;
             void Apply(int next, bool syncSlider)
             {
@@ -93,8 +104,8 @@ namespace HopperOptimization
         {
             if (window == null || ___openItem == null) return;
             bool show = HopperHelper.GetFilterMode(___openItem) != HopperHelper.FILTER_ALLOW;
-            window.Get("bot_common")?.SetVisible(show);
-            window.Get("bot_common_row")?.SetVisible(show);
+            window.Get("hopper_optimization_common")?.SetVisible(show);
+            window.Get("hopper_optimization_common_row")?.SetVisible(show);
         }
 
         [HarmonyPostfix, HarmonyPatch("FillList")]
@@ -221,18 +232,26 @@ namespace HopperOptimization
         internal static void AppendTooltip(RichTextBuilder builder, GameItem item)
         {
             if (builder == null || !HopperHelper.IsIntake(item)) return;
+
+            var outlets = HopperLocations.FindOutlets(item);
+            if (outlets.Count > 1)
+            {
+                string extra = string.Join(", ", outlets.Skip(1).Select(o => o.GetDisplayName(preferCustomName: true)));
+                builder.AddLine($"其他出料口：{extra}", ignoreEmpty: true, RenderHandler.ColorPalette.LightCyan);
+            }
+
             if (HopperHelper.GetFilterMode(item) == HopperHelper.FILTER_ALLOW)
             {
                 var limits = ReadItems(item);
                 int count = HopperHelper.GetFilterList(item).Count(limits.ContainsKey);
                 if (count > 0)
-                    builder.AddLine($"单次传送上限：已设置 {count} 种物品", ignoreEmpty: true, RenderHandler.ColorPalette.LightCyan);
+                    builder.AddLine($"单次传送上限（每出料口）：已设置 {count} 种物品", ignoreEmpty: true, RenderHandler.ColorPalette.LightCyan);
             }
             else
             {
                 int common = Read(item);
                 if (common > 0)
-                    builder.AddLine($"每种每次上限：{common} 件", ignoreEmpty: true, RenderHandler.ColorPalette.LightCyan);
+                    builder.AddLine($"每种每次上限（每出料口）：{common} 件", ignoreEmpty: true, RenderHandler.ColorPalette.LightCyan);
             }
         }
 
@@ -244,56 +263,202 @@ namespace HopperOptimization
             MachineBlender.FlushPendingAutoBlend(target);
         }
 
-        // Run still owns the reentrancy guard. Unlimited intakes use the original loop.
+        // Pulling from a specific outlet only transfers into that outlet.
+        [HarmonyPrefix, HarmonyPatch("RunOutlet")]
+        internal static void BeginForcedOutlet(GameItem outlet) => forcedOutlet = outlet;
+
+        [HarmonyFinalizer, HarmonyPatch("RunOutlet")]
+        internal static void EndForcedOutlet() => forcedOutlet = null;
+
+        private static List<GameInventory> ResolveTargetInventories(GameItem intake, GameInventory source)
+        {
+            var targets = new List<GameInventory>();
+            if (forcedOutlet != null)
+            {
+                if (HopperLocations.Alive(forcedOutlet) && HopperHelper.IsOutlet(forcedOutlet)
+                    && GeneralHelper.IsItemOwned(forcedOutlet))
+                {
+                    var inv = forcedOutlet.parentInventory;
+                    if (inv != null && inv != source) targets.Add(inv);
+                }
+                return targets;
+            }
+
+            var seen = new HashSet<GameInventory>();
+            foreach (var outlet in HopperLocations.FindOutlets(intake))
+            {
+                var inv = outlet?.parentInventory;
+                if (inv != null && inv != source && seen.Add(inv))
+                    targets.Add(inv);
+            }
+            return targets;
+        }
+
+        // Run still owns the reentrancy guard.
+        // Supports sequential overflow across multiple linked outlets with per-outlet quota sharing the intake's limit.
         [HarmonyPrefix, HarmonyPatch("RunUnguarded")]
         internal static bool Transfer(GameItem intake, ref (int moved, int stuck) __result)
         {
-            if (!HopperHelper.IsIntake(intake) || !GeneralHelper.IsItemOwned(intake)) return true;
+            if (!HopperHelper.IsIntake(intake) || !GeneralHelper.IsItemOwned(intake))
+            {
+                __result = (0, 0);
+                return false;
+            }
+
+            var source = intake.parentInventory;
+            if (source == null)
+            {
+                __result = (0, 0);
+                return false;
+            }
+
+            var targets = ResolveTargetInventories(intake, source);
+            if (targets.Count == 0)
+            {
+                __result = (0, 0);
+                return false;
+            }
+
             int mode = HopperHelper.GetFilterMode(intake);
             bool allow = mode == HopperHelper.FILTER_ALLOW;
             var filter = new HashSet<string>(HopperHelper.GetFilterList(intake));
             int common = allow ? 0 : Read(intake);
             var limits = allow ? ReadItems(intake) : null;
-            if (allow ? !filter.Any(limits.ContainsKey) : common == 0) return true;
-
-            var source = intake.parentInventory;
-            var target = HopperHelper.FindOutlet(intake)?.parentInventory;
-            if (source == null || target == null || source == target) return true;
-
             int keep = HopperHelper.GetKeep(intake);
+
             var groups = source.childItems.Where(i =>
                 i != intake && !HopperHelper.IsHopper(i) && GeneralHelper.IsItemOwned(i)
                 && !string.IsNullOrEmpty(i.identifier) && i.MayRemove() && !ItemPinHelper.IsPinned(i)
-                && (mode == HopperHelper.FILTER_ALL ||
-                    filter.Contains(i.identifier) == allow))
+                && Passes(mode, filter, i))
                 .ToList()
                 .GroupBy(i => i.identifier);
 
             int moved = 0, stuck = 0;
             foreach (var group in groups)
             {
-                // All stacks of the same identifier share one quota per run.
                 int limit = common;
                 if (allow) limits.TryGetValue(group.Key, out limit);
-                int available = Available(group.Sum(Units), keep, limit);
-                foreach (var item in group)
+
+                int surplus = Math.Max(0, group.Sum(Units) - keep);
+                if (surplus <= 0) continue;
+
+                int lastRejected = 0;
+                foreach (var target in targets)
                 {
-                    if (available <= 0) break;
-                    int requested = Math.Min(Units(item), available);
-                    Flush(target);
-                    // TryAcceptAll returns the number left behind.
-                    int remaining = GraphUtils.CanAccept(target, item)
-                        ? Math.Max(0, GraphUtils.TryAcceptAll(target, item, requested))
-                        : requested;
-                    int accepted = requested - remaining;
-                    moved += accepted;
-                    stuck += remaining;
-                    available -= accepted;
+                    if (surplus <= 0) break;
+                    // Each outlet independently receives up to `limit`, while total transfers respect `keep`.
+                    int budget = OutletQuota(surplus, limit);
+                    int targetMoved = 0;
+                    int targetRejected = 0;
+                    foreach (var item in group)
+                    {
+                        if (budget <= 0 || surplus <= 0) break;
+                        if (!HopperLocations.Alive(item) || item.parentInventory != source || !item.MayRemove())
+                            continue;
+                        int requested = Math.Min(Units(item), Math.Min(budget, surplus));
+                        Flush(target);
+                        // TryAcceptAll returns the number left behind.
+                        int remaining = GraphUtils.CanAccept(target, item)
+                            ? Math.Max(0, GraphUtils.TryAcceptAll(target, item, requested))
+                            : requested;
+                        int accepted = requested - remaining;
+                        moved += accepted;
+                        targetMoved += accepted;
+                        targetRejected += remaining;
+                        budget -= accepted;
+                        surplus -= accepted;
+                    }
+                    if (targetMoved > 0) Flush(target);
+                    lastRejected = targetRejected;
                 }
+                stuck += lastRejected;
             }
-            if (moved > 0) Flush(target);
+
             __result = (moved, stuck);
             return false;
+        }
+
+        [HarmonyPrefix, HarmonyPatch(nameof(HopperHelper.TryRouteOverflow))]
+        internal static bool RouteOverflowMulti(GameInventory grid, GameItem item, ref bool ___transferring, ref bool __result)
+        {
+            if (grid == null || item == null || ___transferring || IsAway())
+            {
+                __result = false;
+                return false;
+            }
+            ___transferring = true;
+            try
+            {
+                var intakes = grid.childItems
+                    .Where(i => HopperHelper.IsIntake(i) && GeneralHelper.IsItemOwned(i))
+                    .OrderBy(HopperHelper.GetOrder)
+                    .ThenBy(i => i.uniqueId)
+                    .ToList();
+                foreach (var intake in intakes)
+                {
+                    if (!Passes(HopperHelper.GetFilterMode(intake), new HashSet<string>(HopperHelper.GetFilterList(intake)), item))
+                        continue;
+                    foreach (var outlet in HopperLocations.FindOutlets(intake))
+                    {
+                        var target = outlet?.parentInventory;
+                        if (target == null || target == grid) continue;
+                        Flush(target);
+                        if (GraphUtils.CanAccept(target, item) && GraphUtils.TryAcceptAll(target, item) <= 0)
+                        {
+                            if (item.parentInventory == null)
+                                GraphUtils.DestroyIfUnplaced(item);
+                            __result = true;
+                            return false;
+                        }
+                    }
+                }
+                __result = false;
+                return false;
+            }
+            finally
+            {
+                ___transferring = false;
+            }
+        }
+
+        [HarmonyPrefix, HarmonyPatch(nameof(HopperHelper.TryRouteOverflowInto))]
+        internal static bool RouteOverflowIntoMulti(GameInventory grid, GameItem filtered, Func<GameInventory, bool> place,
+            ref bool ___transferring, ref bool __result)
+        {
+            if (grid == null || filtered == null || place == null || ___transferring || IsAway())
+            {
+                __result = false;
+                return false;
+            }
+            ___transferring = true;
+            try
+            {
+                var intakes = grid.childItems
+                    .Where(i => HopperHelper.IsIntake(i) && GeneralHelper.IsItemOwned(i))
+                    .OrderBy(HopperHelper.GetOrder)
+                    .ThenBy(i => i.uniqueId)
+                    .ToList();
+                foreach (var intake in intakes)
+                {
+                    if (!Passes(HopperHelper.GetFilterMode(intake), new HashSet<string>(HopperHelper.GetFilterList(intake)), filtered))
+                        continue;
+                    foreach (var outlet in HopperLocations.FindOutlets(intake))
+                    {
+                        var target = outlet?.parentInventory;
+                        if (target != null && target != grid && place(target))
+                        {
+                            __result = true;
+                            return false;
+                        }
+                    }
+                }
+                __result = false;
+                return false;
+            }
+            finally
+            {
+                ___transferring = false;
+            }
         }
     }
 }
